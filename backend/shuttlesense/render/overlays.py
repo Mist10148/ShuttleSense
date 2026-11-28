@@ -578,7 +578,7 @@ def draw_speed_trail(img: np.ndarray, record: ClipRecord, i: int, state: RenderS
         a_local, b_local = (a[0] - x0, a[1] - y0), (b[0] - x0, b[1] - y0)
         cv2.line(overlay, a_local, b_local, color, width, cv2.LINE_AA)
         cv2.line(wider_overlay, a_local, b_local, color, wider_width, cv2.LINE_AA)
-        cv2.addWeighted(overlay, 0.65, wider_overlay, 0.35, 0, dst=overlay)
+        cv2.addWeighted(overlay, 0.35, wider_overlay, 0.65, 0, dst=overlay)
         alpha = 0.85 - 0.65 * (len(frames) - 1 - j) / length
         cv2.addWeighted(overlay, alpha, region, 1 - alpha, 0, dst=region)
 

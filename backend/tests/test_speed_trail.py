@@ -55,7 +55,7 @@ def test_trail_softens_the_wider_stroke_at_frame_edges(scale, width, wider_width
     color = SPEED_COLORS[-1]
     cv2.line(narrow, (0, 0), (1279, 0), color, width, cv2.LINE_AA)
     cv2.line(wide, (0, 0), (1279, 0), color, wider_width, cv2.LINE_AA)
-    blended = cv2.addWeighted(narrow, 0.65, wide, 0.35, 0)
+    blended = cv2.addWeighted(narrow, 0.35, wide, 0.65, 0)
     alpha = 0.85 - 0.65 / 12
     expected = cv2.addWeighted(blended, alpha, img, 1 - alpha, 0)
 
