@@ -101,7 +101,7 @@ def test_health_says_personalities_are_supported(tmp_path):
 
 
 def test_generator_route_returns_a_draft_and_is_rate_limited(tmp_path):
-    from tests.test_personality_generator import DRAFT
+    from test_personality_generator import DRAFT
 
     fake = FakeProvider(json_responses={"GeneratedPersonality": DRAFT})
     with _client(tmp_path, fake) as client:
