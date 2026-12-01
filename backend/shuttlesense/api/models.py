@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from shuttlesense.coach.personality.models import PersonalityConfig
 from shuttlesense.schema import (
     Call,
     CourtType,
@@ -41,6 +42,7 @@ class Health(BaseModel):
     stroke_models: list[str] = Field(default_factory=list)
     chat_available: bool = False  # a Claude API key is configured on this backend
     chat_max_messages: int = 0  # questions allowed per session
+    coach_personality: bool = True  # chat requests take a personality object (D50)
     watch_video: bool = True
     watch_match_type: bool = True
     watch_realtime: bool = True
@@ -59,6 +61,8 @@ class ChatRequest(BaseModel):
     """POST /jobs/{id}/chat."""
 
     message: str = Field(min_length=1, max_length=1000)
+    # How the coach should talk (D50); absent means the default coach.
+    personality: PersonalityConfig | None = None
 
     @field_validator("message")
     @classmethod

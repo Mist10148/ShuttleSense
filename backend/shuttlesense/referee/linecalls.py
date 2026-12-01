@@ -150,6 +150,18 @@ def _boundary_call(point_m, bounds, bands) -> tuple[Call, float, float, bool]:
     return call, margin, min(confidence, 0.499) if uncertain else confidence, uncertain
 
 
+def nearest_line(point_m: Sequence[float], bounds: Bounds, size: Sequence[float]) -> str:
+    """Plain name of the area's edge nearest the point: side line, back line or service
+    line (the short or doubles long service line of a service box)."""
+    x, y = float(point_m[0]), float(point_m[1])
+    x0, x1, y0, y1 = bounds
+    across = min(abs(x - x0), abs(x - x1))
+    end = y0 if abs(y - y0) <= abs(y - y1) else y1
+    if across < abs(y - end):
+        return "side line"
+    return "back line" if min(abs(end), abs(end - float(size[1]))) < 1e-6 else "service line"
+
+
 def implausible(
     point_m: Sequence[float],
     margin: float,
@@ -199,12 +211,20 @@ def candidate_bounds(
 
 
 def make_line_call(
-    record: ClipRecord, rally: Rally, frame: int, point_m: Sequence[float], cfg: dict[str, Any]
+    record: ClipRecord,
+    rally: Rally,
+    frame: int,
+    point_m: Sequence[float],
+    cfg: dict[str, Any],
+    *,
+    extra_band_m: float = 0.0,
 ) -> LineCall:
+    """The call for one landing. `extra_band_m` widens the band on both axes: how far a
+    shuttle still settling when the clip ended may yet have moved (D60)."""
     court: CourtType = cfg["court"]
     areas = candidate_bounds(record, rally, court, cfg)
     h = np.asarray(record.court.homography) if record.court else None
-    bands = _axis_bands(cfg, h, point_m)
+    bands = np.hypot(_axis_bands(cfg, h, point_m), extra_band_m)
     candidates = [_boundary_call(point_m, bounds, bands) for bounds in areas]
     # Use the most inclusive box for the provisional call and its displayed margin.
     call, margin, confidence, uncertain = max(candidates, key=lambda result: result[1])
@@ -259,7 +279,8 @@ def apply_overrides(record: ClipRecord, overrides: Sequence[LineCallOverrideIn])
     corrections (scoring.apply_corrections) run after this; a winner correction older than
     the rally's override is skipped there, so the newest decision wins (D32).
     """
-    from shuttlesense.referee.rally import rally_winner
+    from shuttlesense.referee.rally import rally_hits, rally_winner
+    from shuttlesense.referee.strikes import final_striker
 
     latest = {o.rally_index: o for o in sorted(overrides, key=lambda o: o.at)}
     rallies = {r.index: r for r in record.rallies}
@@ -274,8 +295,13 @@ def apply_overrides(record: ClipRecord, overrides: Sequence[LineCallOverrideIn])
             continue
         rally.landing.in_court = o.call == "in"
         rally.landing.confidence = 1.0
-        hits = [h for h in record.hits if h.rally_index == rally.index]
-        rally.winner = rally_winner(rally.landing, hits[-1].player if hits else None, size[1] / 2)
+        hits = rally_hits(record, rally)
+        # The user settled IN or OUT; who touched it last still comes from the track, so a
+        # return the hit detector missed is credited like an automated call (D61).
+        striker = final_striker(record, hits, call.frame) if hits else None
+        last = striker.side if striker is not None and striker.side is not None else None
+        last = last or (hits[-1].player if hits else None)
+        rally.winner = rally_winner(rally.landing, last, size[1] / 2)
 
 
 def clear_override(record: ClipRecord, rally_index: int) -> None:

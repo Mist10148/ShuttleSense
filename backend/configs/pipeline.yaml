@@ -104,6 +104,18 @@ stages:
     hold_frames: 5              # legacy tracker only; missing players are now reported as absent
     appearance_weight: 2.0      # legacy doubles tracker only
     partners_close_m: 0.6       # legacy doubles tracker only
+    doubles_keeper:             # D66: keeps all four doubles slots (pose/doubles_keeper.py)
+      enabled: true
+      gate_m: 0.8               # a fill within this of the predicted position...
+      gate_per_frame_m: 0.08    # ...widening per missing frame...
+      max_gate_m: 2.5           # ...up to this
+      max_appearance: 0.5       # shirt colour must match when both are known
+      max_coast_frames: 150     # then the slot re-seeds from a person inside the court
+      reseed_frames: 3          # seen this many frames in the same spot
+      min_height_ratio: 0.45    # box height / expected standing height at the feet
+      max_height_ratio: 2.2
+      swap_margin_m: 0.6        # partners swapped when the other pairing is this much better
+      swap_confirm_frames: 2
 
   court:
     enabled: true
@@ -185,12 +197,30 @@ stages:
     relocate_still_frames: 6    # ...still for this many frames
     relocate_extra_frames: 15   # ...settled within lost_frames_end + this after the loss
     end_rest_frames: 8          # the last rally: a rest this long before the clip ends lands
+    end_min_flight_frames: 15   # ...or, this long after its last hit, a shuttle coming down
+    end_slow_px: 6.0            # ...no faster than this (720p, a frame) as the clip ends (D60)
+    top_exit_frames: 75         # a shuttle lost this long that comes back down into the
+    top_exit_px: 40.0           # ...top of the frame (within this, 720p) was above it: same rally
     line_call:                 # F20, docs/PRD.md: automated calls, never official
       court: singles            # singles | doubles lines
       homography_err_m: 0.05    # line position error from the corner taps
       tracking_err_px: 4.0      # shuttle position error in pixels, scaled to meters per landing
       min_band_m: 0.05          # uncertainty band never narrower than this
       max_out_m: 2.0            # a rest farther outside (BWF 2 m surround) is uncertain
+    serve_inference:            # D47: the side that serves next won the rally before
+      enabled: true
+      min_confidence: 0.6       # the stroke model's confidence that the first hit is a serve
+      min_pause_s: 2.0          # a shorter pause is more likely one rally split in two
+      max_pause_s: 30.0         # longer pauses can hide a change of ends
+      position_margin_m: 0.6    # tolerance on the server's feet in a serving position
+    sequence:                   # D65: winners must fit the service court of each clear serve
+      enabled: true
+      fill_cost: 1.0            # scoring a rally nobody could call
+      flip_cost: 2.5            # giving a close call to the side it did not lean to
+      violation_cost: 4.0       # a serve from the wrong court for the decoded score
+      min_margin: 3.5           # a change must beat every alternative by this (two serves)
+      center_margin_m: 0.3      # feet this close to the centre line give no service court
+      max_points: 20            # followed only while no game could have ended
 
   render:
     enabled: true

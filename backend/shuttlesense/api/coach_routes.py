@@ -24,6 +24,7 @@ from shuttlesense.api.routes import (
 )
 from shuttlesense.api.settings import Settings, get_settings
 from shuttlesense.api.storage import Storage
+from shuttlesense.coach.personality.models import PersonalityConfig
 from shuttlesense.coach.report import CoachReport
 from shuttlesense.schema import ChatMessage, load_record
 
@@ -73,6 +74,9 @@ class CoachChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=1000)
     history: list[Turn] = Field(default_factory=list, max_length=40)
+    # How the coach should talk (D50); absent means the default coach. The practice
+    # follow-up inherits this field but does not use it yet.
+    personality: PersonalityConfig | None = None
 
     @field_validator("message")
     @classmethod
@@ -102,6 +106,7 @@ async def coach_chat(
     """General and progress questions, not tied to one job; Server-Sent Events like
     POST /jobs/{id}/chat. Answers are not saved: the app keeps the conversation."""
     from shuttlesense.coach.chat import ChatError, ChatSettings, answer
+    from shuttlesense.coach.personality import label_for
 
     coach = _coach(request)
     limits: CoachLimits = request.app.state.coach_limits
@@ -119,8 +124,15 @@ async def coach_chat(
     async def events() -> AsyncIterator[str]:
         try:
             async for event in answer(
-                coach, body.message.strip(), history, chat_settings, load_history=load_history
+                coach,
+                body.message.strip(),
+                history,
+                chat_settings,
+                load_history=load_history,
+                personality=body.personality,
             ):
+                if event["type"] == "done" and (label := label_for(body.personality)):
+                    event["message"]["personality_label"] = label
                 yield f"data: {json.dumps(event)}\n\n"
         except ChatError as exc:
             error = {"type": "error", "status": exc.status, "detail": exc.detail}
@@ -188,3 +200,74 @@ async def refresh_coach_report(
 ) -> CoachReport:
     """Write the report again, ignoring the cache."""
     return await _report(job_id, request, storage, jobs, settings, refresh=True)
+
+
+GENERATE_PER_MINUTE = 5
+GENERATE_TIMEOUT_S = 20.0
+
+
+class GenerateRequest(BaseModel):
+    """POST /coach/personality/generate: the player's description of the coach they want."""
+
+    description: str = Field(min_length=1, max_length=500)
+    basePreset: str | None = None
+
+    @field_validator("description")
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("description is blank")
+        return value
+
+
+class GenerateLimits:
+    """One draft at a time and a few per minute, per server process (D53)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.busy = False
+        self.recent: deque[float] = deque()
+
+    def start(self) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if self.busy:
+                raise HTTPException(
+                    status_code=409, detail="a personality is already being drafted"
+                )
+            while self.recent and now - self.recent[0] > 60:
+                self.recent.popleft()
+            if len(self.recent) >= GENERATE_PER_MINUTE:
+                raise HTTPException(status_code=429, detail="too many drafts; wait a minute")
+            self.recent.append(now)
+            self.busy = True
+
+    def end(self) -> None:
+        with self.lock:
+            self.busy = False
+
+
+@router.post("/coach/personality/generate")
+async def generate_personality(body: GenerateRequest, request: Request) -> dict:
+    """A draft coach personality from the player's description, for review in the app. Not
+    saved here. 503 when the coach is off, 502 or 504 when no usable draft came back: the
+    app then drafts one itself."""
+    from shuttlesense.coach.personality.generator import GeneratorError, generate
+
+    coach = _coach(request)
+    state = request.app.state
+    limits = getattr(state, "personality_limits", None)
+    if limits is None:
+        limits = state.personality_limits = GenerateLimits()
+    limits.start()
+    try:
+        return await asyncio.wait_for(
+            generate(coach.provider, body.description, body.basePreset),
+            timeout=GENERATE_TIMEOUT_S,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="drafting took too long") from exc
+    except GeneratorError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        limits.end()

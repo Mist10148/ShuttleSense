@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../shared/widgets/tactile.dart';
 import '../../ui/depth.dart';
+import 'skins/skin_bundle.dart';
+import 'skins/skin_decor.dart';
 import 'tokens.dart';
 
 export 'tokens.dart';
@@ -99,6 +101,19 @@ abstract final class AppTheme {
     highContrast: highContrast,
   );
 
+  /// A theme other than Classic (docs/THEMES.md): the same tactile recipe in its own tones.
+  static ThemeData fromBundle(SkinBundle b, {bool highContrast = false}) => _build(
+    b.brightness,
+    b.players,
+    b.status,
+    b.palette,
+    highContrast: highContrast,
+    tactile: b.tactile,
+    analysis: b.analysis,
+    depth: b.depth,
+    decor: b.decor,
+  );
+
   /// The brief's type scale: light display figures, regular headings, 14 body, 11 captions.
   static TextTheme _textTheme(AppPalette p) {
     // Scores, clocks and stats: digits of equal width, so numbers do not shift as they change.
@@ -162,9 +177,14 @@ abstract final class AppTheme {
     StatusColors status,
     AppPalette p, {
     bool highContrast = false,
+    TactileTokens? tactile,
+    AnalysisColors? analysis,
+    DepthTheme? depth,
+    SkinDecor? decor,
   }) {
     final scheme = _scheme(brightness, p, status);
-    final base = brightness == Brightness.dark ? TactileTokens.dark : TactileTokens.light;
+    final base =
+        tactile ?? (brightness == Brightness.dark ? TactileTokens.dark : TactileTokens.light);
     final t = highContrast ? base.asFlat(p.ink.withValues(alpha: 0.6)) : base;
     // Depth level 3, floating: menus, dialogs, sheets and toasts. Opaque, largest shadow.
     final floatShadow = highContrast ? Colors.transparent : t.shade;
@@ -196,9 +216,10 @@ abstract final class AppTheme {
         players,
         status,
         p,
-        brightness == Brightness.dark ? AnalysisColors.dark : AnalysisColors.light,
+        analysis ?? (brightness == Brightness.dark ? AnalysisColors.dark : AnalysisColors.light),
         t,
-        brightness == Brightness.dark ? DepthTheme.dark : DepthTheme.light,
+        depth ?? (brightness == Brightness.dark ? DepthTheme.dark : DepthTheme.light),
+        decor ?? SkinDecor.classic,
       ],
       visualDensity: VisualDensity.adaptivePlatformDensity,
       scaffoldBackgroundColor: p.page,
@@ -482,6 +503,25 @@ abstract final class AppTheme {
         linearTrackColor: p.surface2,
       ),
       dividerTheme: DividerThemeData(color: p.hairline ?? p.surface2),
+      // Sliders (coach personality, calibration, practice) use ink on a sunken track, like the
+      // progress bars, so they keep 3:1 against cards in every theme (docs/THEMES.md).
+      sliderTheme: SliderThemeData(
+        activeTrackColor: p.ink,
+        inactiveTrackColor: t.recess,
+        thumbColor: p.ink,
+        overlayColor: p.ink.withValues(alpha: 0.12),
+        activeTickMarkColor: p.onInk.withValues(alpha: 0.6),
+        inactiveTickMarkColor: p.ink.withValues(alpha: 0.4),
+        valueIndicatorColor: p.ink,
+        valueIndicatorTextStyle: TextStyle(
+          fontFamily: fontFamily,
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          color: p.onInk,
+        ),
+        disabledActiveTrackColor: p.ink.withValues(alpha: 0.38),
+        disabledThumbColor: p.ink.withValues(alpha: 0.5),
+      ),
     );
   }
 }

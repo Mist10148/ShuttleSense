@@ -14,6 +14,8 @@ import '../../shared/widgets/section_card.dart';
 import '../../shared/widgets/status_pill.dart';
 import '../../core/theme/tokens.dart';
 import '../../shared/widgets/tactile.dart';
+import 'widgets/coach_personality_card.dart';
+import 'widgets/theme_picker_card.dart';
 
 /// Settings grouped as Connection, Appearance, Notifications, Privacy & data and About. The
 /// analysis mode is not here: the mode chooser on the Analyze tab is its one home.
@@ -110,6 +112,10 @@ class SettingsScreen extends ConsumerWidget {
           ),
         ),
         const SizedBox(height: Spacing.lg),
+        const ThemePickerCard(),
+        const SizedBox(height: Spacing.lg),
+        const CoachPersonalityCard(),
+        const SizedBox(height: Spacing.lg),
         SectionCard(
           title: 'Notifications',
           icon: Icons.notifications_none,
@@ -134,6 +140,10 @@ class SettingsScreen extends ConsumerWidget {
                 'API. No video, frames or images are sent.',
               ),
               const _Bullet('Delete an analysis, or its video too, from History.'),
+              const _Bullet(
+                'A coach personality you pick (and any names or instructions you add) goes '
+                'with your questions to the coach.',
+              ),
               const SizedBox(height: Spacing.sm),
               Wrap(
                 spacing: Spacing.sm,

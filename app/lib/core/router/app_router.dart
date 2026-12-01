@@ -15,7 +15,9 @@ import '../../features/processing/processing_screen.dart';
 import '../../features/practice/practice_screen.dart';
 import '../../features/results/results_screen.dart';
 import '../../features/settings/settings_screen.dart';
+import '../../features/coach_personality/coach_personality_screen.dart';
 import '../../features/styleguide/styleguide_screen.dart';
+import '../../features/styleguide/theme_gallery_screen.dart';
 import '../../features/upload/upload_screen.dart';
 import '../../features/watch/watch_screen.dart';
 import '../../shared/widgets/message_view.dart';
@@ -35,8 +37,14 @@ abstract final class Routes {
   static const home = '/';
   static const history = '/history';
   static const settings = '/settings';
+
+  /// Settings > AI Coach > Customize (docs/COACH_PERSONALITY.md).
+  static const coachPersonality = '/settings/coach';
   static const styleguide = '/styleguide';
   static const coach = '/coach';
+
+  /// Every theme side by side (docs/THEMES.md).
+  static const themeGallery = '/styleguide/themes';
 
   static String calibrate(String videoId) => '/videos/$videoId/calibrate';
   static String job(String jobId) => '/jobs/$jobId';
@@ -87,6 +95,7 @@ final routerProvider = Provider<GoRouter>((ref) {
     routes: [
       GoRoute(path: Routes.connect, builder: (context, state) => const ConnectScreen()),
       GoRoute(path: Routes.styleguide, builder: (context, state) => const StyleguideScreen()),
+      GoRoute(path: Routes.themeGallery, builder: (context, state) => const ThemeGalleryScreen()),
       StatefulShellRoute.indexedStack(
         builder: (context, state, shell) => AdaptiveShell(navigationShell: shell),
         branches: [
@@ -160,7 +169,16 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
           StatefulShellBranch(
             routes: [
-              GoRoute(path: Routes.settings, builder: (context, state) => const SettingsScreen()),
+              GoRoute(
+                path: Routes.settings,
+                builder: (context, state) => const SettingsScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'coach',
+                    builder: (context, state) => const CoachPersonalityScreen(),
+                  ),
+                ],
+              ),
             ],
           ),
         ],

@@ -21,6 +21,14 @@ from typing import TYPE_CHECKING, Any
 from shuttlesense.coach.digest import Digest
 from shuttlesense.coach.index import Chunk, Retriever
 from shuttlesense.coach.llm import ChatError, Refused, describe_error
+from shuttlesense.coach.personality import (
+    PersonalityConfig,
+    build_personality_block,
+    cue_limit,
+    is_serious,
+)
+from shuttlesense.coach.personality.serious import CRISIS, CRISIS_NOTE, CRISIS_REPLY, DISTRESS
+from shuttlesense.coach.personality.serious import OVERLAY as SERIOUS_OVERLAY
 from shuttlesense.coach.router import Route, route
 from shuttlesense.coach.session_docs import (
     RULE_DRILLS,
@@ -318,9 +326,11 @@ async def answer(
     digest: Digest | None = None,
     record: ClipRecord | None = None,
     load_history: Callable[[], list[SessionSummary]] | None = None,
+    personality: PersonalityConfig | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield {"type": "delta", "text"} events, then {"type": "done", "message", "disclaimer",
-    "sources"}. Raises ChatError (shown to the user) when the provider fails."""
+    "sources"}. Raises ChatError (shown to the user) when the provider fails. [personality]
+    changes how the answer is worded, never the rules or the data (D50, D51)."""
     if coach.provider is None:
         raise ChatError("The coach is off: no Gemini or Claude API key is set.", 503)
     # A side alone answers the coach's clarification and belongs to the preceding question.
@@ -336,6 +346,12 @@ async def answer(
     else:
         routed = await route(question, coach.provider, job_bound=record is not None)
     prefix = ""
+    # Someone in distress is never told "badminton only": the coach answers, calmly (D52).
+    crisis = bool(CRISIS.search(question))
+    distress = crisis or bool(DISTRESS.search(question))
+    # Self-harm words get the fixed support line, not the injury reply (D57).
+    if crisis or (distress and routed.intent == "off_topic"):
+        routed = Route(intent="knowledge", source=routed.source)
     if routed.intent == "off_topic":
         text = OFF_TOPIC_REPLY
         yield {"type": "delta", "text": text}
@@ -361,6 +377,9 @@ async def answer(
             yield {"type": "delta", "text": text}
             yield _done(text, [], [])
             return
+    if crisis:
+        prefix = CRISIS_REPLY
+        yield {"type": "delta", "text": prefix}
     if routed.intent == "safety":
         prefix = SAFETY_REPLY
         yield {"type": "delta", "text": prefix}
@@ -382,12 +401,23 @@ async def answer(
     if routed.intent == "history" and not past:
         system += "\nNo comparable finished sessions were retrieved."
     system += _section("Badminton knowledge", knowledge)
-    if prefix:
+    if crisis:
+        system += CRISIS_NOTE
+    elif prefix:
         system += (
             "\n\nThe app has already told the player it cannot assess injuries and that they "
             "should see a qualified professional. Do not repeat that; answer only the "
             "technique or training part of the question, briefly, without diagnosing."
         )
+    if personality is not None:
+        limit = cue_limit(personality)
+        if limit != 3:
+            cues = "one concrete cue" if limit == 1 else f"{limit} concrete cues"
+            system = system.replace("at most three concrete cues", f"at most {cues}")
+        serious = is_serious(routed.intent, question, history)
+        system += build_personality_block(personality, serious=serious)
+    if distress and (personality is None or personality.is_default()):
+        system += "\n\n" + SERIOUS_OVERLAY
     turns = [{"role": m.role, "text": m.text} for m in history[-settings.history_messages :]]
     turns.append({"role": "user", "text": question})
     parts: list[str] = []

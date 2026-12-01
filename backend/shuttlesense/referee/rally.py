@@ -37,6 +37,19 @@ FALLING_FRAMES = 8  # frames before the loss that must show the shuttle coming d
 # A shuttle that settles before the clip ends (D48): nothing can follow the last frame, so a
 # shorter rest than stationary_frames_end is enough to call it.
 END_REST_FRAMES = 8
+# A shuttle still coming down as the clip ends (D60): seen in the last END_WINDOW_FRAMES,
+# at least end_min_flight_frames after the last hit, moving no more than end_slow_px a frame
+# (and under END_SLOW_SHARE of its fastest flight), after frames END_FASTER_BEFORE times
+# faster.
+END_WINDOW_FRAMES = 6
+END_MIN_FLIGHT_FRAMES = 15
+END_SLOW_PX = 6.0
+END_SLOW_SHARE = 1 / 3
+END_FASTER_BEFORE = 1.5
+# A high shuttle above the frame (D62): lost for up to this long, it is back in play when it
+# comes down into the frame within this distance of the top edge.
+TOP_EXIT_FRAMES = 75
+TOP_EXIT_PX = 40.0
 # stages.referee keys that count frames.
 FRAME_KEYS = (
     "stationary_frames_end",
@@ -45,8 +58,10 @@ FRAME_KEYS = (
     "relocate_still_frames",
     "relocate_extra_frames",
     "end_rest_frames",
+    "top_exit_frames",
+    "end_min_flight_frames",
 )
-PIXEL_KEYS = ("rest_radius_px", "min_approach_px", "relocate_px")
+PIXEL_KEYS = ("rest_radius_px", "min_approach_px", "relocate_px", "top_exit_px", "end_slow_px")
 
 
 def scaled_pixels(cfg: dict[str, Any], height: int | None) -> dict[str, Any]:
@@ -57,6 +72,8 @@ def scaled_pixels(cfg: dict[str, Any], height: int | None) -> dict[str, Any]:
         "rest_radius_px": REST_RADIUS_PX,
         "min_approach_px": MIN_APPROACH_PX,
         "relocate_px": RELOCATE_PX,
+        "top_exit_px": TOP_EXIT_PX,
+        "end_slow_px": END_SLOW_PX,
     }
     for key in PIXEL_KEYS:
         out[key] = float(out.get(key, defaults[key])) * scale
@@ -199,6 +216,51 @@ def _relocated_rest(
     return None
 
 
+def _flew(visible: np.ndarray, xy: np.ndarray, hit: int, end: int, cfg: dict[str, Any]) -> bool:
+    """Whether the shuttle moved min_approach_px or more between a hit and the rally's end.
+
+    A one-hit "rally" in which it never did is a hit detected on a shuttle lying on the floor
+    or being carried back to serve, not play (D62).
+    """
+    far = float(cfg.get("min_approach_px", MIN_APPROACH_PX))
+    seen = [i for i in range(max(0, hit), min(len(visible), end + 1)) if visible[i]]
+    if not seen:
+        return True  # nothing to judge by: keep the rally, as before
+    pts = xy[seen]
+    return bool((np.linalg.norm(pts - pts[0], axis=1) >= far).any())
+
+
+def _back_from_above(
+    visible: np.ndarray,
+    xy: np.ndarray,
+    last_visible: int,
+    now: int,
+    stop: int,
+    cfg: dict[str, Any],
+    unobserved: set[int],
+) -> int | None:
+    """The frame a shuttle lost from view comes back down into the top of the frame, if it
+    does within top_exit_frames of the loss (D62).
+
+    A high clear or lift can stay above the frame for longer than lost_frames_end. When it
+    reappears at the top edge (within top_exit_px) and comes down, it never left play: the
+    rally goes on. An unobserved frame before it proves nothing, so it gives None.
+    """
+    window = int(cfg.get("top_exit_frames", TOP_EXIT_FRAMES))
+    top = float(cfg.get("top_exit_px", TOP_EXIT_PX))
+    end = min(stop, len(visible), last_visible + window + 1)
+    for j in range(now + 1, end):
+        if j in unobserved:
+            return None
+        if not visible[j]:
+            continue
+        if xy[j][1] > top:
+            return None  # found somewhere else: not the same flight coming back
+        later = [k for k in range(j + 1, min(end, j + 5)) if visible[k]]
+        return j if later and xy[later[-1]][1] > xy[j][1] else None
+    return None
+
+
 @dataclass(frozen=True)
 class Segment:
     start: int
@@ -208,6 +270,9 @@ class Segment:
     # Where it lies in the image: the median of its resting detections, steadier than the
     # first resting frame, which may be taken mid-bounce (D48).
     landing_px: tuple[float, float] | None = None
+    # A shuttle still settling as the clip ended (D60): where it was a few frames before, so
+    # the line call's band can cover how far it may still have moved.
+    moving_from_px: tuple[float, float] | None = None
 
 
 def _rest_after(
@@ -234,6 +299,7 @@ def _rest_after(
     still = int(cfg.get("stationary_frames_end", 20))
     radius = float(cfg.get("rest_radius_px", STATIONARY_PX))
     last_visible, missing = frame, 0
+    resume: int | None = None  # the shuttle comes back down into the frame here (D62)
     rest = _RestRun(radius)
     for i in range(frame, stop):
         if i in unobserved:
@@ -245,11 +311,13 @@ def _rest_after(
             missing += 1
             if missing > MAX_MISSED_AT_REST:
                 rest.reset()
-            if missing >= lost:
-                found = _relocated_rest(visible, xy, last_visible, cfg, unobserved)
-                return (last_visible, *found) if found else (last_visible, None, None)
+            if missing >= lost and resume is None:
+                resume = _back_from_above(visible, xy, last_visible, i, stop, cfg, unobserved)
+                if resume is None:
+                    found = _relocated_rest(visible, xy, last_visible, cfg, unobserved)
+                    return (last_visible, *found) if found else (last_visible, None, None)
             continue
-        missing = 0
+        missing, resume = 0, None
         last_visible = i
         rest.add(i, xy[i])
         if rest.count >= still:
@@ -348,6 +416,65 @@ def _settled_at_end(
     return None
 
 
+def _settling_at_end(
+    visible: np.ndarray,
+    xy: np.ndarray,
+    frame: int,
+    n: int,
+    cfg: dict[str, Any],
+    unobserved: set[int],
+) -> tuple[int, np.ndarray, np.ndarray] | None:
+    """(landing frame, image point, point a few frames before) when the clip ends just as the
+    last rally's shuttle comes down, before it has rested end_rest_frames (D60).
+
+    A clip cut, or a live session stopped, a moment after the shuttle touched the floor
+    leaves it still sliding or tumbling a few pixels a frame. It counts as landed where it
+    was last seen when: it is seen in the last frames, end_min_flight_frames or more after
+    the last hit; it moves no more than end_slow_px a frame (median) and under a third of its
+    fastest flight since the hit; it was coming down (image y rising) both in those frames
+    and in the ones before, where it was clearly faster. A shuttle at the top of a flight is
+    also slow, but it was rising just before. The call's band then grows by how far it moved
+    in its last frames (rally.run), so a shuttle near a line stays a close call.
+    """
+    k = END_WINDOW_FRAMES
+    min_flight = int(cfg.get("end_min_flight_frames", END_MIN_FLIGHT_FRAMES))
+    slow = float(cfg.get("end_slow_px", END_SLOW_PX))
+    if n - frame <= min_flight or any(i in unobserved for i in range(frame, n)):
+        return None
+    tail = [j for j in range(n - k, n) if visible[j]]
+    prior = [j for j in range(n - 2 * k, n - k) if visible[j]]
+    if len(tail) < k - 1 or tail[-1] < n - 2 or len(prior) < 3 or tail[0] - frame < min_flight:
+        return None
+
+    def speeds(frames: list[int]) -> np.ndarray:
+        steps = [
+            np.linalg.norm(xy[b] - xy[a]) / (b - a)
+            for a, b in zip(frames[:-1], frames[1:], strict=True)
+            if b - a <= 2
+        ]
+        return np.asarray(steps, dtype=float)
+
+    now = speeds(tail)
+    flight = speeds([j for j in range(frame, n) if visible[j]])
+    if not len(now) or not len(flight):
+        return None
+    median = float(np.median(now))
+    falling = xy[tail[-1]][1] > xy[tail[0]][1] and xy[prior[-1]][1] > xy[prior[0]][1]
+    before = speeds(prior)
+    if not (
+        falling
+        and median <= slow
+        and median <= END_SLOW_SHARE * float(flight.max())
+        and len(before)
+        and float(before.mean()) >= END_FASTER_BEFORE * median
+    ):
+        return None
+    if not _approached(visible, xy, tail[0], frame, cfg):
+        return None
+    back = tail[-4] if len(tail) >= 4 else tail[0]
+    return tail[-1], xy[tail[-1]], xy[back]
+
+
 def segment_rallies(
     visible: np.ndarray,
     xy: np.ndarray,
@@ -365,6 +492,7 @@ def segment_rallies(
     of the clip is left open.
     """
     n = len(visible)
+    unob = unobserved or set()
     hits = sorted(h for h in hits if 0 <= h < n)
     if not hits:
         return []
@@ -393,6 +521,10 @@ def segment_rallies(
                 if settled is not None:
                     at, px = settled
                     segments.append(Segment(start, at, True, at, (float(px[0]), float(px[1]))))
+                elif (settling := _settling_at_end(visible, xy, hits[k], n, cfg, unob)) is not None:
+                    at, px, before = settling
+                    spot, was = (float(px[0]), float(px[1])), (float(before[0]), float(before[1]))
+                    segments.append(Segment(start, at, True, at, spot, was))
                 else:
                     segments.append(Segment(start, n - 1, False, None))
                 k += 1
@@ -519,39 +651,197 @@ def next_serve_side(
     return serve.player
 
 
-def landing_winner(record: ClipRecord, rally: Rally) -> PlayerSide | None:
-    """The automated winner from the rally's landing alone (D45 guards included)."""
+@dataclass(frozen=True)
+class LandingDecision:
+    """What the rally's landing alone says about its winner."""
+
+    winner: PlayerSide | None
+    certain: bool = False  # a call outside the uncertainty band, with a known striker
+    note: str | None = None  # why the user should look at it (Rally.review)
+
+
+def _other(side: PlayerSide) -> PlayerSide:
+    return "far" if side == "near" else "near"
+
+
+def landing_decision(record: ClipRecord, rally: Rally) -> LandingDecision:
+    """The automated winner from the rally's landing alone (D45, D59, D61).
+
+    IN: the side whose half it landed on loses, whoever struck it. OUT: the last striker
+    loses, so the striker must be known: the last detected hit, or a later strike found on
+    the track (strikes.final_striker). An OUT on the striker's own half is their fault (the
+    shot never crossed) when the striker is clearly named and the shuttle was seen all the
+    way down; otherwise a return may have been missed and nobody is awarded. A striker
+    nobody can name gives no winner.
+
+    A close call (inside the uncertainty band) goes to the side the measurement leans to and
+    is not `certain`: the review asks the user to check it (D59). One at the net, where the
+    half is unknown, goes against a clearly named striker (a net fault is the likelier
+    story), else by the half it leans to. A landing far outside the court (likely a false
+    detection) and no landing at all give no winner.
+    """
+    from shuttlesense.referee.strikes import final_striker
+
+    landing = rally.landing
+    if landing is None:
+        return LandingDecision(None, note="Not called: no landing was seen. Pick the winner")
+    call = next((c for c in record.line_calls if c.rally_index == rally.index), None)
+    where = _where(record, rally, landing, call)
+    if where.far_off:
+        return LandingDecision(
+            None, note="Not called: it landed far outside the court, likely a false detection"
+        )
+    certain = landing.confidence >= 0.5
+    if not certain and where.box_unknown:
+        # Not a close call but an unknown server: which service court applies is the doubt.
+        return LandingDecision(
+            None, note="Not called: it depends on which service court the serve came from"
+        )
+    close = None if certain else _close_note(landing, call, where)
+    half: PlayerSide = "far" if landing.y_m >= where.net_y else "near"
+    landed_at = call.frame if call else rally.end_frame
+    if not certain and where.at_net:
+        striker = final_striker(record, rally_hits(record, rally), landed_at)
+        if striker is not None and striker.side is not None and striker.clear:
+            return LandingDecision(
+                _other(striker.side),
+                note=f"Close call: it came down at the net after {striker.side}'s shot. Check it",
+            )
+        if not landing.in_court:
+            return LandingDecision(
+                None, note="Not called: OUT at the net, but who touched it last is unclear"
+            )
+        return LandingDecision(_other(half), note="Close call: it came down at the net. Check it")
+    if landing.in_court:
+        return LandingDecision(_other(half), certain=certain, note=close)
+    striker = final_striker(record, rally_hits(record, rally), landed_at)
+    if striker is None or striker.side is None:
+        return LandingDecision(
+            None, note="Not called: OUT, but who touched it last is unclear. Pick the winner"
+        )
+    if striker.side != half:
+        return LandingDecision(half, certain=certain, note=close)
+    # Out on the striker's own half: their shot never crossed the net (BWF Law 13), unless
+    # a return was missed. Only a striker the wrists clearly name, followed by a shuttle
+    # seen all the way down, rules that out (D61).
+    if striker.clear and _seen_down(record, striker.frame, landed_at):
+        own = f"{striker.side.capitalize()} touched it last and it went out on their own side"
+        return LandingDecision(_other(half), certain=certain, note=close or own)
+    return LandingDecision(
+        None,
+        note=f"Not called: OUT on {half}'s side after {half}'s touch; a return may have been "
+        "missed. Pick the winner",
+    )
+
+
+@dataclass(frozen=True)
+class _Where:
+    net_y: float
+    at_net: bool  # within the band of the net: the half is unknown
+    far_off: bool  # beyond the court surround: more likely a false detection
+    line: str  # the nearest line of the area it was called against
+    box_unknown: bool  # a serve's possible service courts disagree on in or out
+
+
+def _where(record: ClipRecord, rally: Rally, landing: Landing, call: Any) -> _Where:
+    """Where a landing lies against the net, the court surround and the nearest line."""
+    from shuttlesense.court.lines import play_bounds
+    from shuttlesense.referee.linecalls import (
+        DEFAULTS,
+        _axis_bands,
+        candidate_bounds,
+        line_call_config,
+        nearest_line,
+        signed_margin,
+    )
     from shuttlesense.schema import COURT_SIZE_M
 
     size = record.court.court_size_m if record.court else COURT_SIZE_M
-    hits = rally_hits(record, rally)
-    last = hits[-1].player if hits else None
-    return rally_winner(rally.landing, last, size[1] / 2, check_side=True)
+    court = call.court if call is not None else "singles"
+    point = (landing.x_m, landing.y_m)
+    h = np.asarray(record.court.homography) if record.court else None
+    cfg = line_call_config(None)
+    band = float(_axis_bands(cfg, h, point)[1]) if np.isfinite(point).all() else np.inf
+    margin = signed_margin(point, play_bounds(court, size))
+    areas = candidate_bounds(record, rally, court, cfg)
+    calls = {signed_margin(point, area) >= 0 for area in areas}
+    return _Where(
+        net_y=size[1] / 2,
+        at_net=abs(landing.y_m - size[1] / 2) < band,
+        far_off=margin < -float(DEFAULTS["max_out_m"]),
+        line=nearest_line(point, areas[0], size),
+        box_unknown=len(calls) > 1,
+    )
+
+
+def _close_note(landing: Landing, call: Any, where: _Where) -> str:
+    """'Close call: looks OUT by 4 cm at the back line. Check it' (D59)."""
+    word = "IN" if landing.in_court else "OUT"
+    cm = abs(call.margin_cm) if call is not None else None
+    if cm is None:
+        return f"Close call: looks {word} near the {where.line}. Check it"
+    if cm < 1:
+        return f"Close call: looks {word}, on the {where.line}. Check it"
+    return f"Close call: looks {word} by {cm:.0f} cm at the {where.line}. Check it"
+
+
+def _seen_down(record: ClipRecord, frame: int, landed_at: int) -> bool:
+    """Whether the shuttle was tracked from a strike to its landing with no gap that could
+    hide a return (strikes.tracked_after)."""
+    from shuttlesense.referee.strikes import MAX_GAP_FRAMES, track, tracked_after
+
+    xy, visible = track(record)
+    gap = max(1, round(MAX_GAP_FRAMES * (record.fps or 30.0) / 30.0))
+    return tracked_after(visible, xy, frame, landed_at, gap)
+
+
+def landing_winner(record: ClipRecord, rally: Rally) -> PlayerSide | None:
+    """The automated winner from the rally's landing alone (landing_decision)."""
+    return landing_decision(record, rally).winner
 
 
 def decide_winner(
     record: ClipRecord, rally: Rally, next_rally: Rally | None, cfg: dict[str, Any] | None
 ) -> PlayerSide | None:
-    """The automated winner from the landing and the next serve together (D47).
+    """The automated winner from the landing and the next serve together (D47, D59).
 
-    The landing decides when it can. A rally it cannot decide (no landing seen, lost, held,
-    uncertain, implausible) is decided by a clear next serve. When both are there and
-    disagree, one of them is wrong (a misplaced landing, a missed hit, a serve credited to
-    the wrong side), so nobody is awarded and the user decides: a wrong point is worse
-    than an unscored one (D45).
+    A certain landing decides; when a clear next serve disagrees with it, one of them is
+    wrong (a misplaced landing, a missed hit, a serve credited to the wrong side), so nobody
+    is awarded and the user decides: a wrong point is worse than an unscored one (D45). A
+    close call gives way to a clear next serve, which is the better evidence, and otherwise
+    stands as the likely winner, flagged for the user to check. A rally the landing cannot
+    decide at all (none seen, lost, held, far off court, striker unknown) is decided by a
+    clear next serve.
     """
-    by_landing = landing_winner(record, rally)
+    return _decide(record, rally, next_rally, cfg)[0]
+
+
+def _decide(
+    record: ClipRecord, rally: Rally, next_rally: Rally | None, cfg: dict[str, Any] | None
+) -> tuple[PlayerSide | None, str, PlayerSide | None]:
+    """decide_winner's winner, how firm it is ("pinned", "close" or "open": nobody
+    awarded) and the clear next serve's side."""
+    decision = landing_decision(record, rally)
     by_serve = next_serve_side(record, rally, next_rally, cfg)
-    if by_landing is None or by_serve is None:
-        return by_landing or by_serve
-    return by_landing if by_landing == by_serve else None
+    if decision.winner is None:
+        return by_serve, "pinned" if by_serve else "open", by_serve
+    if not decision.certain:
+        return (by_serve, "pinned", by_serve) if by_serve else (decision.winner, "close", None)
+    if by_serve in (None, decision.winner):
+        return decision.winner, "pinned", by_serve
+    return None, "open", by_serve
 
 
-def referee_review(record: ClipRecord, rally: Rally) -> str | None:
-    """Why the user should look at how this rally was decided, from the record alone (D47).
+def referee_review(
+    record: ClipRecord, rally: Rally, cfg: dict[str, Any] | None = None
+) -> str | None:
+    """Why the user should look at how this rally was decided, from the record alone (D47,
+    D59).
 
     A rally scored from the next serve, or withheld because its landing and the next serve
-    disagree, says so. A rally the user decided (override or winner correction) does not.
+    disagree, says so; so do a close call given to the likely side and a rally the referee
+    could not call. A rally the user decided (override or winner correction) does not, nor
+    does a certain call.
     """
     if record.court is None:
         return None
@@ -561,29 +851,93 @@ def referee_review(record: ClipRecord, rally: Rally) -> str | None:
     if any(c.rally_index == rally.index and c.override is not None for c in record.line_calls):
         return None
     following = next((r for r in record.rallies if r.index == rally.index + 1), None)
-    by_serve = next_serve_side(record, rally, following, None)
-    if by_serve is None:
-        return None
-    by_landing = landing_winner(record, rally)
-    if by_landing is None and rally.winner == by_serve:
-        return f"Scored for {by_serve} from the next serve: no landing call decided it"
-    if by_landing is not None and by_landing != by_serve and rally.winner is None:
-        return f"The landing gives the rally to {by_landing}, but {by_serve} served next"
-    return None
+    by_serve = next_serve_side(record, rally, following, cfg)
+    decision = landing_decision(record, rally)
+    by_landing = decision.winner
+    withheld = decision.certain and by_serve is not None and by_landing not in (None, by_serve)
+    if rally.winner is not None and (rally.winner not in (by_landing, by_serve) or withheld):
+        # Only the serve-court check (D65) gives a winner neither the landing nor the next
+        # serve gave, or settles a rally they disagreed on.
+        return (
+            f"Scored for {rally.winner} from where the servers stood: the score only adds "
+            "up that way. Check it"
+        )
+    if by_serve is not None:
+        if by_landing is None and rally.winner == by_serve:
+            return f"Scored for {by_serve} from the next serve: no landing call decided it"
+        if decision.certain and by_landing != by_serve and rally.winner is None:
+            return f"The landing gives the rally to {by_landing}, but {by_serve} served next"
+        if not decision.certain and by_landing is not None:
+            if by_landing == by_serve:
+                return None  # the close call and the next serve agree
+            return (
+                f"Close call given to {by_serve}, who served next; the landing leaned to "
+                f"{by_landing}. Check it"
+            )
+    if rally.winner is not None and rally.winner != by_landing:
+        return None  # decided some other way: nothing to add
+    return decision.note
 
 
-def apply_serve_evidence(record: ClipRecord, cfg: dict[str, Any] | None) -> None:
+def apply_serve_evidence(
+    record: ClipRecord, cfg: dict[str, Any] | None, start: ScorePair | None = None
+) -> None:
     """Set every rally's automated winner from its landing and the next serve.
 
     The winner is recomputed from the record each time, never read from rally.winner, so
-    this can run again as rallies are added (live). The user's line-call overrides and
-    score corrections are applied after it by their callers and still win.
+    this can run again as rallies are added (live). With the start score known, the
+    winners are then checked against the service court of each clear serve (D65,
+    referee.sequence). The user's line-call overrides and score corrections are applied
+    after it by their callers and still win.
     """
+    from shuttlesense.referee.sequence import decodable, decode, sequence_config
+
     if record.court is None:
         return  # no court, no automated decisions (the stage needs one)
     rallies = sorted(record.rallies, key=lambda r: r.index)
-    for rally, following in zip(rallies, [*rallies[1:], None], strict=True):
-        rally.winner = decide_winner(record, rally, following, cfg)
+    if not rallies:
+        return  # a live window of phantom hits only: nothing to decide yet
+    decided = [
+        _decide(record, rally, following, cfg)
+        for rally, following in zip(rallies, [*rallies[1:], None], strict=True)
+    ]
+    for rally, (winner, _, _) in zip(rallies, decided, strict=True):
+        rally.winner = winner
+    sc = sequence_config(cfg)
+    if start is None or not sc["enabled"]:
+        return
+    n = decodable(len(rallies), start, cfg)
+    steps = [
+        _step(record, following, d, sc)
+        for following, d in zip([*rallies[1:], None][:n], decided[:n], strict=True)
+    ]
+    for rally, winner in zip(rallies[:n], decode(steps, start, cfg), strict=True):
+        rally.winner = winner
+
+
+def _step(
+    record: ClipRecord,
+    following: Rally | None,
+    decided: tuple[PlayerSide | None, str, PlayerSide | None],
+    sc: dict[str, Any],
+) -> Any:
+    """A rally's options for the sequence decoder, and the serve seen after it."""
+    from shuttlesense.referee.sequence import Step, serve_parity
+
+    winner, kind, by_serve = decided
+    if kind == "pinned":
+        options = {winner: 0.0}
+    elif kind == "close":
+        assert winner is not None
+        options = {winner: 0.0, _other(winner): float(sc["flip_cost"])}
+    else:
+        options = {None: 0.0, "near": float(sc["fill_cost"]), "far": float(sc["fill_cost"])}
+    served = None
+    if by_serve is not None and following is not None:
+        hits = rally_hits(record, following)
+        parity = serve_parity(record, hits[0], float(sc["center_margin_m"])) if hits else None
+        served = (by_serve, parity) if parity is not None else None
+    return Step(options=options, served=served)
 
 
 def build_events(record: ClipRecord) -> list[RallyEvent]:
@@ -641,8 +995,12 @@ def run(record: ClipRecord, ctx: StageContext) -> ClipRecord:
     # Singles or doubles lines follow the match (the job's court), whatever line_call says.
     line_cfg = {**line_call_config(cfg), "court": court_type(ctx.config)}
     rallies, calls = [], []
-    for index, seg in enumerate(segments):
+    for seg in segments:
         hits_in = [h for h in record.hits if seg.start <= h.frame <= seg.end]
+        if len(hits_in) == 1 and not _flew(visible, xy, hits_in[0].frame, seg.end, cfg):
+            hits_in[0].rally_index = None
+            continue  # a "hit" on a shuttle lying still or carried: not a rally (D62)
+        index = len(rallies)
         for h in hits_in:
             h.rally_index = index
         rally = Rally(index=index, start_frame=seg.start, end_frame=seg.end)
@@ -655,7 +1013,12 @@ def run(record: ClipRecord, ctx: StageContext) -> ClipRecord:
             point = image_to_court(np.asarray(record.court.homography), spot[None, :])[0]
         # A point near the homography's horizon maps to inf/NaN, which JSON cannot hold.
         if landing is not None and point is not None and np.isfinite(point).all():
-            call = make_line_call(record, rally, landing, point, line_cfg)
+            extra = 0.0
+            if seg.moving_from_px is not None:  # still settling at the clip's end (D60)
+                h = np.asarray(record.court.homography)
+                was = image_to_court(h, np.asarray([seg.moving_from_px]))[0]
+                extra = float(np.linalg.norm(was - point)) if np.isfinite(was).all() else np.inf
+            call = make_line_call(record, rally, landing, point, line_cfg, extra_band_m=extra)
             call.id = len(calls)
             calls.append(call)
             x_m, y_m = call.landing_xy
@@ -669,14 +1032,15 @@ def run(record: ClipRecord, ctx: StageContext) -> ClipRecord:
         f.rally_state = "in_play" if inside else "between_rallies"
     record.rallies = rallies
     record.line_calls = calls
-    if size:
-        # The landing decides each rally it can; the next serve decides the rest (D47).
-        apply_serve_evidence(record, cfg)
-    count_strokes(record)
     start = ScorePair(**ctx.config.get("start_score", {}) or {})
+    if size:
+        # The landing decides each rally it can; the next serve decides the rest (D47), and
+        # the serve courts check that the winners add up (D65).
+        apply_serve_evidence(record, cfg, start)
+    count_strokes(record)
     match = match_config(ctx.config)
     record.score = apply_rallies(record.rallies, start, **match)
-    flag_service(record, start)
+    flag_service(record, start, cfg)
     record.rally_events = build_events(record)
     ctx.progress(1.0)
     return record

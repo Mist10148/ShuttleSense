@@ -51,6 +51,8 @@ dependencies:
   web_socket_channel: ^3.0.3
   flutter_local_notifications: ^22.3.3
   wakelock_plus: ^1.7.0
+  flutter_svg: ^2.3.4
+  audioplayers: ^6.7.1
 
 dev_dependencies:
   flutter_test:
@@ -80,6 +82,11 @@ flutter:
   # Outfit, the app font (SIL Open Font License; static weights cut from the variable font).
   assets:
     - assets/fonts/OFL.txt
+    # Theme assets from Wonderboard (docs/THEMES.md, "Asset provenance").
+    - assets/skins/backrooms/
+    - assets/skins/denia/
+    # Third-party character art and fan art: remove before any public release.
+    - assets/skins/denia/pics/
   fonts:
     - family: Outfit
       fonts:
